@@ -431,6 +431,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // identity and the zoom bucket are unchanged (common during rapid pan/zoom).
   double _lastPinZoomBucket = -1.0;
   Set<Marker>? _lastPinMarkersSource; // identity-compared, not value-compared
+  Set<Polygon>? _lastOverlayPolygonsSource;
 
   // Last camera zoom bucket processed for polygon and pin updates.
   double _lastCameraZoomBucket = -1.0;
@@ -932,6 +933,9 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // ── Overlay polygon rebuild (widget-level selection highlight) ────────────
 
   void _rebuildOverlayPolygons() {
+    if (identical(_lastOverlayPolygonsSource, widget.polygons)) return;
+    _lastOverlayPolygonsSource = widget.polygons;
+
     final out = <fmap.Polygon>[];
     for (final p in widget.polygons) {
       if (!p.visible || p.points.isEmpty) continue;

@@ -2982,14 +2982,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   // Cached marker set — rebuilt only when _collections or _mapFilterIds
   // actually change, not on every setState / camera move / GPS update.
   Set<Marker> _cachedMarkers = const {};
+  List<FruitCollection>? _markerSourceCollections;
+  Set<String>? _markerSourceFilter;
 
   // ── plot overlay state ─────────────────────────────────────────────────────
   Set<Polygon> _plotPolygons = {};
   LatLngBounds? _plotBounds; // pre-computed estate bounds, set once
   Map<String, PlotCoverageProgress> _plotCoverageProgress = {};
+  String? _coverageCacheKey;
 
   /// Names of plots marked as ripe — drives the light-red overlay.
   Set<String> _ripeNamesOnMap = {};
+  String? _plotOverlayCacheKey;
 
   /// Name of the currently-selected plot (matches PlotData.name / polygonId
   /// prefix).  Null = no selection.  Used only to drive polygon colours;
@@ -3554,6 +3558,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final engine = _mapController?.engine;
     if (engine == null) return;
 
+    final cacheKey = _coverageCacheKeyFor(overrideGeometry);
+    if (_coverageCacheKey == cacheKey) return;
+
     final plotsByName = <String, PlotData>{
       for (final plot in PlotService.instance.plots) plot.name: plot,
     };
@@ -3649,7 +3656,39 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         ),
       );
     }
+    _coverageCacheKey = cacheKey;
     _mapController?.triggerRender();
+  }
+
+  String _coverageCacheKeyFor(Map<String, List<PolygonPart>> overrideGeometry) {
+    final entries = _plotCoverageProgress.values.toList()
+      ..sort((a, b) => a.plotId.compareTo(b.plotId));
+    final buffer = StringBuffer();
+    for (final progress in entries) {
+      buffer.write(
+        '${progress.plotId}|${progress.completed}|'
+        '${progress.coveredHectares}|${progress.coverageDirection.name}|'
+        '${progress.updatedAt.microsecondsSinceEpoch};',
+      );
+    }
+    final overrides = overrideGeometry.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    for (final override in overrides) {
+      buffer.write('${override.key}:');
+      for (final part in override.value) {
+        buffer.write('${part.outerRing.length}|');
+        for (final point in part.outerRing) {
+          buffer.write('${point.latitude},${point.longitude};');
+        }
+        for (final hole in part.holes) {
+          buffer.write('h${hole.length}|');
+          for (final point in hole) {
+            buffer.write('${point.latitude},${point.longitude};');
+          }
+        }
+      }
+    }
+    return buffer.toString();
   }
 
   // ---------------------------------------------------------------------------
@@ -3882,6 +3921,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       return;
     }
 
+    final sortedRipeNames = _ripeNamesOnMap.toList()..sort();
+    final cacheKey = '${_selectedPlotName ?? ''}|${sortedRipeNames.join(',')}';
+    if (_plotOverlayCacheKey == cacheKey) return;
+    _plotOverlayCacheKey = cacheKey;
+
     // Build a name → PlotData lookup map once so every subsequent lookup
     // is O(1) instead of O(N) via firstWhere.
     final plotByName = <String, PlotData>{for (final p in plots) p.name: p};
@@ -3889,7 +3933,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final polygons = <Polygon>{};
 
     // ── 1. Ripe overlays (light red) ───────────────────────────────────────
-    for (final ripeName in _ripeNamesOnMap) {
+    for (final ripeName in sortedRipeNames) {
       final plot = plotByName[ripeName];
       if (plot == null) continue;
       for (var r = 0; r < plot.rings.length; r++) {
@@ -3957,10 +4001,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// inside the canvas never has to parse label strings or run RegExps on
   /// zoom-bucket changes.
   void _rebuildMarkers() {
+    final filter = _mapFilterIds;
+    if (identical(_markerSourceCollections, _collections) &&
+        _setEquals(_markerSourceFilter, filter)) {
+      return;
+    }
+    _markerSourceCollections = _collections;
+    _markerSourceFilter = filter == null ? null : Set.unmodifiable(filter);
+
     final built = _collections
         .where((c) {
           if (c.isCollected) return false;
-          if (_mapFilterIds != null && !_mapFilterIds!.contains(c.id)) {
+          if (filter != null && !filter.contains(c.id)) {
             return false;
           }
           return true;
@@ -3979,6 +4031,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         })
         .toSet();
     _cachedMarkers = built;
+  }
+
+  static bool _setEquals(Set<String>? a, Set<String>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return a == b;
+    if (a.length != b.length) return false;
+    return a.every(b.contains);
   }
 
   // ---------------------------------------------------------------------------

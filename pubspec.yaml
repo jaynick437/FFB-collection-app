@@ -1,0 +1,63 @@
+name: fruit_collection
+description: FFB Fruit Collection Tracking Mobile App — offline-first, local SQLite storage.
+
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.47.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Sensor fusion — compass heading + step counting for field positioning
+  sensors_plus: ^7.1.1
+  pedometer:
+    path: packages/pedometer
+
+  # Geolocation
+  geolocator: ^9.0.2
+
+  # Lightweight key-value store — used to persist the collector code within a day
+  shared_preferences: ^2.3.2
+
+  # Local Storage
+  sqflite: ^2.3.0
+  sqflite_common_ffi_web: ^1.3.2
+  path: ^1.8.3
+  path_provider: ^2.1.0
+
+  # Utilities
+  uuid: ^4.0.0
+  intl: ^0.19.0
+
+  # UI/UX
+  cupertino_icons: ^1.0.2
+
+  # Maps — MapSpace engine (Leaflet-style vector GIS for Flutter)
+  flutter_map: ^8.1.1
+  latlong2: ^0.9.1
+  proj4dart: ^2.1.0
+  connectivity_plus: ^6.1.4
+  file_picker: ^9.0.0
+  xml: ^6.5.0
+  supabase_flutter: ^2.17.2
+  postgrest: ^2.9.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/kwae_plots.geojson
+    - assets/plot_lods/low_zoom.geojson
+    - assets/plot_lods/mid_zoom.geojson
+    - assets/plot_lods/full_detail.geojson
+    - kwae_roads.geojson

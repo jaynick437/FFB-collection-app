@@ -94,8 +94,6 @@ export 'mapspace/multiscale_geometry_cache.dart' show PlotLodTier;
 // Re-export LatLng so callers keep `import 'map_canvas.dart'` working.
 typedef LatLng = ll.LatLng;
 
-const double kPolygonSimplificationTolerance = 0.15;
-
 // =============================================================================
 // Camera types (public, backward-compatible)
 // =============================================================================
@@ -120,8 +118,7 @@ class CameraUpdate {
     LatLngBounds bounds,
     double padding,
     LatLng center,
-  ) =>
-      CameraUpdate._(CameraUpdateBoundsWithCenter(bounds, padding, center));
+  ) => CameraUpdate._(CameraUpdateBoundsWithCenter(bounds, padding, center));
 
   static CameraUpdate zoomIn() =>
       const CameraUpdate._(CameraUpdateZoomStep(1.0));
@@ -220,12 +217,12 @@ class MapSpaceMapEngine {
     required void Function(List<String>) setOrder,
     required void Function(String) zoomToLayer,
     required void Function() zoomToFullExtent,
-  })  : _addLayerFn = addLayer,
-        _removeLayerFn = removeLayer,
-        _setVisibilityFn = setVisibility,
-        _setOrderFn = setOrder,
-        _zoomToLayerFn = zoomToLayer,
-        _zoomToFullExtentFn = zoomToFullExtent;
+  }) : _addLayerFn = addLayer,
+       _removeLayerFn = removeLayer,
+       _setVisibilityFn = setVisibility,
+       _setOrderFn = setOrder,
+       _zoomToLayerFn = zoomToLayer,
+       _zoomToFullExtentFn = zoomToFullExtent;
 
   void addLayer(VectorMapLayer layer) => _addLayerFn(layer);
   void removeLayer(String id) => _removeLayerFn(id);
@@ -272,9 +269,11 @@ class CustomMapController {
 
   // ── Navigation API (new, also callable from main.dart via engine shim) ───
 
-  void zoomToFeature(String layerId, String featureId,
-          {double padding = 40.0}) =>
-      _state?._zoomToFeature(layerId, featureId, padding: padding);
+  void zoomToFeature(
+    String layerId,
+    String featureId, {
+    double padding = 40.0,
+  }) => _state?._zoomToFeature(layerId, featureId, padding: padding);
 
   void zoomToLayer(String layerId, {double padding = 40.0}) =>
       _state?._zoomToLayer(layerId, padding: padding);
@@ -316,8 +315,11 @@ class CustomMapWidget extends StatefulWidget {
   final ValueListenable<LatLng?>? locationNotifier;
 
   final void Function(
-          String layerId, String featureId, Map<String, dynamic> properties)?
-      onFeatureTap;
+    String layerId,
+    String featureId,
+    Map<String, dynamic> properties,
+  )?
+  onFeatureTap;
 
   /// Optional callback that resolves a per-feature stroke color for line layers.
   ///
@@ -329,7 +331,7 @@ class CustomMapWidget extends StatefulWidget {
   /// Used by main.dart to pass road condition colors without coupling the
   /// canvas to RoadConditionService.
   final Map<String, Color> Function(String layerId, List<String> featureIds)?
-      lineFeatureColorResolver;
+  lineFeatureColorResolver;
 
   /// Optional callback that resolves a per-feature buffer (halo) color.
   ///
@@ -338,7 +340,7 @@ class CustomMapWidget extends StatefulWidget {
   /// main line to create a glow/buffer effect (poor = yellow halo,
   /// critical = red halo).  Features absent from the map get no buffer.
   final Map<String, Color> Function(String layerId, List<String> featureIds)?
-      lineFeatureBufferColorResolver;
+  lineFeatureBufferColorResolver;
 
   const CustomMapWidget({
     super.key,
@@ -420,8 +422,6 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // Debounce for zoom-triggered pin rebuilds.
   Timer? _pinZoomDebounce;
   static const _kPinZoomDebounce = Duration(milliseconds: 150);
-  Timer? _viewportCullingDebounce;
-  static const _kViewportCullingDebounce = Duration(milliseconds: 80);
 
   double? _pinCameraZoom;
   double? _pinCameraZoomBucket;
@@ -514,7 +514,6 @@ class _MapCanvasState extends State<CustomMapWidget> {
   void dispose() {
     widget.locationNotifier?.removeListener(_onLocationChanged);
     _pinZoomDebounce?.cancel();
-    _viewportCullingDebounce?.cancel();
     _mapSettings.removeListener(_onSettingsChanged);
     _layerStack.removeListener(_onLayerStackChanged);
     _basemapManager.removeListener(_onBasemapChanged);
@@ -558,14 +557,10 @@ class _MapCanvasState extends State<CustomMapWidget> {
         if (ctx != null &&
             _renderer.needsPolygonRebuild(ctx, activeTier: newTier)) {
           _buildPolygons();
-        } else {
-          _scheduleViewportCulling();
         }
-      } else {
-        _scheduleViewportCulling();
       }
-      // No-op when neither tier nor bucket changed (pure pan within same
-      // zoom level). flutter_map handles the viewport repositioning internally.
+      // Pan updates and changes within the same tier reuse cached feature lists.
+      // Only a tier, layer, or style change rebuilds map geometry.
     } else if (change & MapSettingsChange.outputSize != 0) {
       _triggerFullRender();
     }
@@ -723,39 +718,6 @@ class _MapCanvasState extends State<CustomMapWidget> {
     }
   }
 
-  void _scheduleViewportCulling() {
-    _viewportCullingDebounce?.cancel();
-    _viewportCullingDebounce = Timer(_kViewportCullingDebounce, () {
-      final ctx = _renderContext();
-      if (ctx == null) return;
-
-      final polygons = _renderer.buildPolygons(
-        ctx,
-        lodCache: _lodCache,
-        activeTier: _activeLodTier,
-      );
-      final colorOverrides = _resolveLineColorOverrides(ctx);
-      final bufferOverrides = _resolveLineBufferOverrides(ctx);
-      final polylines = _renderer.buildPolylines(
-        ctx,
-        featureColorOverrides: colorOverrides,
-      );
-      final bufferPolylines = _renderer.buildBufferPolylines(
-        ctx,
-        featureBufferOverrides: bufferOverrides,
-      );
-
-      if (!mounted) return;
-      setState(() {
-        _fmEnginePolygons = polygons;
-        _fmEnginePolylines = polylines;
-        _fmEngineBufferPolylines = bufferPolylines;
-        _lastLineColorOverrides = colorOverrides;
-        _lastLineBufferOverrides = bufferOverrides;
-      });
-    });
-  }
-
   void _scheduleZoomPinRebuild() {
     _pinZoomDebounce?.cancel();
     _pinZoomDebounce = Timer(_kPinZoomDebounce, () {
@@ -764,11 +726,11 @@ class _MapCanvasState extends State<CustomMapWidget> {
   }
 
   RenderContext? _renderContext() => RenderContext.create(
-        settings: _mapSettings,
-        layerStack: _layerStack,
-        transform: _transform,
-        renderCrs: CrsDefinition.epsg4326,
-      );
+    settings: _mapSettings,
+    layerStack: _layerStack,
+    transform: _transform,
+    renderCrs: CrsDefinition.epsg4326,
+  );
 
   // ── Map ready callback ────────────────────────────────────────────────────
 
@@ -811,15 +773,25 @@ class _MapCanvasState extends State<CustomMapWidget> {
       if (cmd is CameraUpdateLatLngZoom) {
         _fmController.move(cmd.target, cmd.zoom);
       } else if (cmd is CameraUpdateLatLngBounds) {
-        _fmController.fitCamera(fmap.CameraFit.bounds(
-          bounds: fmap.LatLngBounds(cmd.bounds.southwest, cmd.bounds.northeast),
-          padding: EdgeInsets.all(cmd.padding),
-        ));
+        _fmController.fitCamera(
+          fmap.CameraFit.bounds(
+            bounds: fmap.LatLngBounds(
+              cmd.bounds.southwest,
+              cmd.bounds.northeast,
+            ),
+            padding: EdgeInsets.all(cmd.padding),
+          ),
+        );
       } else if (cmd is CameraUpdateBoundsWithCenter) {
-        _fmController.fitCamera(fmap.CameraFit.bounds(
-          bounds: fmap.LatLngBounds(cmd.bounds.southwest, cmd.bounds.northeast),
-          padding: EdgeInsets.all(cmd.padding),
-        ));
+        _fmController.fitCamera(
+          fmap.CameraFit.bounds(
+            bounds: fmap.LatLngBounds(
+              cmd.bounds.southwest,
+              cmd.bounds.northeast,
+            ),
+            padding: EdgeInsets.all(cmd.padding),
+          ),
+        );
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!_mapReady) return;
           final zoom = _fmController.camera.zoom;
@@ -851,7 +823,8 @@ class _MapCanvasState extends State<CustomMapWidget> {
     final feature = layer.featureById(featureId);
     if (feature == null) {
       debugPrint(
-          '[MapCanvas] zoomToFeature: feature "$featureId" not found in "$layerId"');
+        '[MapCanvas] zoomToFeature: feature "$featureId" not found in "$layerId"',
+      );
       return;
     }
     final srcExtent = feature.geometry.bounds;
@@ -933,10 +906,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
     // The cache will not be ready until the build completes; _buildPolygons
     // falls back to full geometry in the meantime.
     if (layer.geometryType == FeatureGeometryType.polygon) {
-      _lodCache.scheduleBuild(
-        layer,
-        mpp: _mapSettings.mapUnitsPerPixel,
-      );
+      _lodCache.scheduleBuild(layer, mpp: _mapSettings.mapUnitsPerPixel);
     }
     // _onLayerStackChanged fires automatically via listener.
   }
@@ -965,12 +935,14 @@ class _MapCanvasState extends State<CustomMapWidget> {
     final out = <fmap.Polygon>[];
     for (final p in widget.polygons) {
       if (!p.visible || p.points.isEmpty) continue;
-      out.add(fmap.Polygon(
-        points: p.points,
-        color: p.fillColor,
-        borderColor: p.strokeColor,
-        borderStrokeWidth: p.strokeWidth.clamp(0.0, 100.0),
-      ));
+      out.add(
+        fmap.Polygon(
+          points: p.points,
+          color: p.fillColor,
+          borderColor: p.strokeColor,
+          borderStrokeWidth: p.strokeWidth.clamp(0.0, 100.0),
+        ),
+      );
     }
     if (mounted) {
       setState(() => _fmOverlayPolygons = List.unmodifiable(out));
@@ -984,9 +956,11 @@ class _MapCanvasState extends State<CustomMapWidget> {
   void _rebuildUserPins() {
     final settingsZoom = _mapSettings.zoom;
     final cameraZoom = _pinCameraZoom;
-    debugPrint('[PIN_CAL] _rebuildUserPins entered '
-        'settingsZoom=${settingsZoom.toStringAsFixed(3)} '
-        'cameraZoom=${cameraZoom?.toStringAsFixed(3) ?? 'unavailable'}');
+    debugPrint(
+      '[PIN_CAL] _rebuildUserPins entered '
+      'settingsZoom=${settingsZoom.toStringAsFixed(3)} '
+      'cameraZoom=${cameraZoom?.toStringAsFixed(3) ?? 'unavailable'}',
+    );
 
     // Use the reference zoom until the first camera callback.
     final zoomBucket = _pinCameraZoomBucket ?? 17.0;
@@ -1005,10 +979,12 @@ class _MapCanvasState extends State<CustomMapWidget> {
     final pinW = r * 2 + 4;
     final pinH = r * 2 + r + 4; // circle diameter + tail length + padding
     // TEMPORARY calibration print — remove after logging the three views.
-    debugPrint('[PIN_CAL] settingsZoom=${settingsZoom.toStringAsFixed(3)} '
-        'cameraZoom=${cameraZoom?.toStringAsFixed(3) ?? 'unavailable'} '
-        'bucket=$zoomBucket  r=${r.toStringAsFixed(3)} '
-        'pinW=${pinW.toStringAsFixed(2)} pinH=${pinH.toStringAsFixed(2)}');
+    debugPrint(
+      '[PIN_CAL] settingsZoom=${settingsZoom.toStringAsFixed(3)} '
+      'cameraZoom=${cameraZoom?.toStringAsFixed(3) ?? 'unavailable'} '
+      'bucket=$zoomBucket  r=${r.toStringAsFixed(3)} '
+      'pinW=${pinW.toStringAsFixed(2)} pinH=${pinH.toStringAsFixed(2)}',
+    );
 
     final pins = widget.markers.map((m) {
       // Use pre-extracted display fields — no string parsing per zoom change.
@@ -1161,7 +1137,8 @@ class _MapCanvasState extends State<CustomMapWidget> {
     final bmEnabled = _basemapManager.basemapEnabled;
     final bmUnavailable = _basemapManager.basemapUnavailable;
     // Capture non-null tile provider separately so Dart null-promotes cleanly.
-    final tileProvider = (basemap != null &&
+    final tileProvider =
+        (basemap != null &&
             basemap.id != 'NONE' &&
             bmEnabled &&
             !bmUnavailable &&
@@ -1183,47 +1160,50 @@ class _MapCanvasState extends State<CustomMapWidget> {
         final children = <Widget>[];
 
         if (!showTile) {
-          children.add(Positioned.fill(
-            child: ColoredBox(color: Colors.grey.shade300),
-          ));
+          children.add(
+            Positioned.fill(child: ColoredBox(color: Colors.grey.shade300)),
+          );
         }
         if (tileProvider != null) {
-          children.add(fmap.TileLayer(
-            key: ValueKey('tile_${tileProvider.id}'),
-            urlTemplate: tileProvider.urlTemplate,
-            subdomains: tileProvider.subdomains,
-            minNativeZoom: tileProvider.minZoom.toInt(),
-            maxNativeZoom: tileProvider.maxZoom.toInt(),
-            maxZoom: tileProvider.maxZoom,
-            userAgentPackageName: tileProvider.userAgentPackageName ??
-                'com.example.fruit_collection',
-          ));
+          children.add(
+            fmap.TileLayer(
+              key: ValueKey('tile_${tileProvider.id}'),
+              urlTemplate: tileProvider.urlTemplate,
+              subdomains: tileProvider.subdomains,
+              minNativeZoom: tileProvider.minZoom.toInt(),
+              maxNativeZoom: tileProvider.maxZoom.toInt(),
+              maxZoom: tileProvider.maxZoom,
+              userAgentPackageName:
+                  tileProvider.userAgentPackageName ??
+                  'com.example.fruit_collection',
+            ),
+          );
         }
 
         // 2. Engine polygon layers (GeoJSON features)
         //
-        // simplificationTolerance is explicitly set to 0.15 as the starting
-        // point for render-time geometry reduction. This keeps zoomed-out
-        // polygon edges stable while avoiding the distortion introduced by more
-        // aggressive values.
-        children.add(fmap.PolygonLayer(
-          key: const ValueKey('engine_poly'),
-          polygons: _fmEnginePolygons,
-          polygonCulling: true,
-          polygonLabels: true,
-          drawLabelsLast: true,
-          simplificationTolerance: kPolygonSimplificationTolerance,
-        ));
+        children.add(
+          fmap.PolygonLayer(
+            key: const ValueKey('engine_poly'),
+            polygons: _fmEnginePolygons,
+            polygonCulling: true,
+            polygonLabels: true,
+            drawLabelsLast: true,
+            simplificationTolerance: 0,
+          ),
+        );
 
         // 3. Widget-level overlay (selection highlight)
         if (_fmOverlayPolygons.isNotEmpty) {
-          children.add(fmap.PolygonLayer(
-            key: const ValueKey('overlay_poly'),
-            polygons: _fmOverlayPolygons,
-            polygonCulling: true,
-            polygonLabels: false,
-            simplificationTolerance: kPolygonSimplificationTolerance,
-          ));
+          children.add(
+            fmap.PolygonLayer(
+              key: const ValueKey('overlay_poly'),
+              polygons: _fmOverlayPolygons,
+              polygonCulling: true,
+              polygonLabels: false,
+              simplificationTolerance: 0,
+            ),
+          );
         }
 
         // 4. Engine polyline layers (road/line features)
@@ -1238,71 +1218,75 @@ class _MapCanvasState extends State<CustomMapWidget> {
         //
         //   4b. Dashed road lines — all 1 823 roads with per-feature colors.
         //       Served from MapRenderer._lineCache on every pan frame.
-        //       simplificationTolerance: 0.5 activates flutter_map's cached
-        //       Douglas-Peucker simplification (keyed per integer zoom level).
-        //       This reduces the vertex count fed to getOffsetsXY,
-        //       areOffsetsVisible, and DashedPixelHiker each frame without
-        //       changing any stored geometry.  Road lines are approximated path
-        //       data — not authoritative boundaries — so sub-pixel vertex
-        //       reduction is safe.  Plot PolygonLayer stays at 0.0.
+        //       The renderer removes only near-collinear vertices. Flutter Map
+        //       performs no additional tolerance-based simplification, so bends
+        //       and complex geometry remain intact.
         if (_fmEngineBufferPolylines.isNotEmpty) {
-          children.add(fmap.PolylineLayer(
-            key: const ValueKey('engine_buffers'),
-            polylines: _fmEngineBufferPolylines,
-            cullingMargin: 20,
-            simplificationTolerance: 1.0,
-          ));
+          children.add(
+            fmap.PolylineLayer(
+              key: const ValueKey('engine_buffers'),
+              polylines: _fmEngineBufferPolylines,
+              cullingMargin: 20,
+              simplificationTolerance: 0,
+            ),
+          );
         }
 
         if (_fmEnginePolylines.isNotEmpty) {
-          children.add(fmap.PolylineLayer(
-            key: const ValueKey('engine_lines'),
-            polylines: _fmEnginePolylines,
-            cullingMargin: 20,
-            simplificationTolerance: 0.35,
-          ));
+          children.add(
+            fmap.PolylineLayer(
+              key: const ValueKey('engine_lines'),
+              polylines: _fmEnginePolylines,
+              cullingMargin: 20,
+              simplificationTolerance: 0,
+            ),
+          );
         }
 
         // 5. (labels are now drawn by PolygonLayer directly)
 
         // 6. User teardrop pins
         if (_fmUserPins.isNotEmpty) {
-          children.add(fmap.MarkerLayer(
-            key: const ValueKey('user_pins'),
-            markers: _fmUserPins,
-            rotate: false,
-          ));
+          children.add(
+            fmap.MarkerLayer(
+              key: const ValueKey('user_pins'),
+              markers: _fmUserPins,
+              rotate: false,
+            ),
+          );
         }
 
         // 7. My-location blue dot
         if (widget.myLocationEnabled && _currentLocation != null) {
           final loc = _currentLocation!;
-          children.add(fmap.CircleLayer(
-            key: const ValueKey('myloc'),
-            circles: [
-              fmap.CircleMarker(
-                point: loc,
-                radius: 9,
-                color: Colors.blue.withValues(alpha: 0.15),
-                borderColor: Colors.blue.withValues(alpha: 0.35),
-                borderStrokeWidth: 1,
-              ),
-              fmap.CircleMarker(
-                point: loc,
-                radius: 4,
-                color: Colors.white,
-                borderColor: Colors.white,
-                borderStrokeWidth: 0,
-              ),
-              fmap.CircleMarker(
-                point: loc,
-                radius: 3,
-                color: const Color(0xFF1A73E8),
-                borderColor: Colors.white,
-                borderStrokeWidth: 1.5,
-              ),
-            ],
-          ));
+          children.add(
+            fmap.CircleLayer(
+              key: const ValueKey('myloc'),
+              circles: [
+                fmap.CircleMarker(
+                  point: loc,
+                  radius: 9,
+                  color: Colors.blue.withValues(alpha: 0.15),
+                  borderColor: Colors.blue.withValues(alpha: 0.35),
+                  borderStrokeWidth: 1,
+                ),
+                fmap.CircleMarker(
+                  point: loc,
+                  radius: 4,
+                  color: Colors.white,
+                  borderColor: Colors.white,
+                  borderStrokeWidth: 0,
+                ),
+                fmap.CircleMarker(
+                  point: loc,
+                  radius: 3,
+                  color: const Color(0xFF1A73E8),
+                  borderColor: Colors.white,
+                  borderStrokeWidth: 1.5,
+                ),
+              ],
+            ),
+          );
         }
 
         final flutterMap = fmap.FlutterMap(
@@ -1323,12 +1307,14 @@ class _MapCanvasState extends State<CustomMapWidget> {
               final center = camera.center;
               final bounds = camera.visibleBounds;
               // Update the authoritative MapSettings extent.
-              _mapSettings.setExtent(MapExtent(
-                xmin: bounds.southWest.longitude,
-                ymin: bounds.southWest.latitude,
-                xmax: bounds.northEast.longitude,
-                ymax: bounds.northEast.latitude,
-              ));
+              _mapSettings.setExtent(
+                MapExtent(
+                  xmin: bounds.southWest.longitude,
+                  ymin: bounds.southWest.latitude,
+                  xmax: bounds.northEast.longitude,
+                  ymax: bounds.northEast.latitude,
+                ),
+              );
               final pos = CameraPosition(target: center, zoom: cameraZoom);
               _controller._updatePosition(pos);
               widget.onCameraMove?.call(pos);
@@ -1461,7 +1447,9 @@ class _BasemapControlBridgeState extends State<_BasemapControlBridge>
   void initState() {
     super.initState();
     _animCtrl = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 180));
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    );
     _fadeAnim = CurvedAnimation(parent: _animCtrl, curve: Curves.easeInOut);
     widget.basemapManager.addListener(_onChanged);
   }
@@ -1538,26 +1526,33 @@ class _BasemapControlBridgeState extends State<_BasemapControlBridge>
                       ),
                     ),
                     const Divider(height: 1, thickness: 1),
-                    ...providers.map((p) => _ProviderRow(
-                          provider: p,
-                          isSelected: p.id == currentId,
-                          isUnavailable: p.id == currentId && unavailable,
-                          isOnline: isOnline,
-                          onTap: () => _select(p.id),
-                        )),
+                    ...providers.map(
+                      (p) => _ProviderRow(
+                        provider: p,
+                        isSelected: p.id == currentId,
+                        isUnavailable: p.id == currentId && unavailable,
+                        isOnline: isOnline,
+                        onTap: () => _select(p.id),
+                      ),
+                    ),
                     if (!isOnline)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Icon(Icons.wifi_off,
-                                size: 12, color: Colors.orange),
+                            const Icon(
+                              Icons.wifi_off,
+                              size: 12,
+                              color: Colors.orange,
+                            ),
                             const SizedBox(width: 5),
                             Text(
                               'Satellite unavailable offline',
                               style: TextStyle(
-                                  fontSize: 10, color: Colors.orange.shade700),
+                                fontSize: 10,
+                                color: Colors.orange.shade700,
+                              ),
                             ),
                           ],
                         ),
@@ -1632,8 +1627,9 @@ class _ProviderRow extends StatelessWidget {
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                color:
-                    greyedOut ? Colors.grey.shade400 : const Color(0xFF111111),
+                color: greyedOut
+                    ? Colors.grey.shade400
+                    : const Color(0xFF111111),
               ),
             ),
             if (isUnavailable) ...[
@@ -1818,11 +1814,11 @@ VectorMapLayer buildVectorLayerFromGeoJson({
     final dynamic rawName = (labelField != null && props[labelField] != null)
         ? props[labelField]
         : (props['name'] ??
-            props['plot_name'] ??
-            props['Field name'] ??
-            props['id'] ??
-            f['id'] ??
-            '${id}_ft_$i');
+              props['plot_name'] ??
+              props['Field name'] ??
+              props['id'] ??
+              f['id'] ??
+              '${id}_ft_$i');
     final featureId = rawName.toString();
 
     // ── Parse geometry into PolygonPart list ──────────────────────────────
@@ -1861,20 +1857,23 @@ VectorMapLayer buildVectorLayerFromGeoJson({
 
     if (parts.isEmpty) continue;
 
-    features.add(VectorFeature(
-      id: featureId,
-      name: featureId,
-      geometry: FeatureGeometry(
-        type: geomType,
-        parts: List.unmodifiable(parts),
+    features.add(
+      VectorFeature(
+        id: featureId,
+        name: featureId,
+        geometry: FeatureGeometry(
+          type: geomType,
+          parts: List.unmodifiable(parts),
+        ),
+        properties: Map.unmodifiable(props),
       ),
-      properties: Map.unmodifiable(props),
-    ));
+    );
   }
 
   // Determine the dominant geometry type from the parsed features so the
   // layer geometryType field is accurate (all-line layers → line, else polygon).
-  final layerGeomType = features.isNotEmpty &&
+  final layerGeomType =
+      features.isNotEmpty &&
           features.every((f) => f.geometry.type == FeatureGeometryType.line)
       ? FeatureGeometryType.line
       : FeatureGeometryType.polygon;
@@ -1915,10 +1914,7 @@ PolygonPart? _polygonCoordsToPart(List<dynamic> polyCoords) {
     if (hole.length >= 3) holes.add(hole);
   }
 
-  return PolygonPart(
-    outerRing: outer,
-    holes: List.unmodifiable(holes),
-  );
+  return PolygonPart(outerRing: outer, holes: List.unmodifiable(holes));
 }
 
 /// Convert a GeoJSON coordinate ring array to a List<LatLng>.

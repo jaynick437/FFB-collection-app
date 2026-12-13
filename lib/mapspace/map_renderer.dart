@@ -60,6 +60,8 @@
 // (text + fontSize + fontWeight + color) so style variants are stored
 // independently and reused across frames.
 
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart' as fmap;
 import 'package:latlong2/latlong.dart';
@@ -79,7 +81,7 @@ class MapRenderer {
   /// Maps layer id → pre-built fmap.Polygon list.
   /// Valid until the layer data, style, destination CRS, or active LOD tier
   /// changes.
-  final Map<String, List<_CachedPolygon>> _polyCache = {};
+  final Map<String, List<fmap.Polygon>> _polyCache = {};
 
   /// Maps layer id → source layer reference used to build the cache entry.
   /// Used to detect style/data changes without a full rebuild.
@@ -98,7 +100,7 @@ class MapRenderer {
   /// Maps layer id → pre-built fmap.Polyline list (dashed/colored road lines).
   /// Never contains buffer halos — those live in _bufferLineCache.
   /// Invalidated under the same conditions as the polygon cache.
-  final Map<String, List<_CachedPolyline>> _lineCache = {};
+  final Map<String, List<fmap.Polyline>> _lineCache = {};
 
   /// Maps layer id → source layer reference for the polyline cache.
   final Map<String, VectorMapLayer> _lineCacheSource = {};
@@ -188,7 +190,8 @@ class MapRenderer {
       if (cached == null || !identical(cachedSource, layer)) return true;
 
       if (layer.labelConfig.field != null) {
-        final labelsVisible = ctx.zoom >= layer.labelConfig.minimumZoom &&
+        final labelsVisible =
+            ctx.zoom >= layer.labelConfig.minimumZoom &&
             (layer.labelConfig.maximumZoom == null ||
                 ctx.zoom <= layer.labelConfig.maximumZoom!);
         if (_polyCacheLabelsVisible[layer.id] != labelsVisible) return true;
@@ -223,7 +226,8 @@ class MapRenderer {
       if (layer.geometryType != FeatureGeometryType.polygon) continue;
 
       final hasLabels = layer.labelConfig.field != null;
-      final labelsVisible = ctx.zoom >= layer.labelConfig.minimumZoom &&
+      final labelsVisible =
+          ctx.zoom >= layer.labelConfig.minimumZoom &&
           (layer.labelConfig.maximumZoom == null ||
               ctx.zoom <= layer.labelConfig.maximumZoom!);
       final cached = _polyCache[layer.id];
@@ -235,14 +239,15 @@ class MapRenderer {
       //  • the layer object hasn't changed (same data/style), AND
       //  • for labelled layers: label visibility is unchanged, AND
       //  • the active LOD tier is unchanged.
-      final cacheValid = cached != null &&
+      final cacheValid =
+          cached != null &&
           cachedSource != null &&
           identical(cachedSource, layer) &&
           (!hasLabels || cachedLabelsVisible == labelsVisible) &&
           cachedTier == activeTier;
 
       if (cacheValid) {
-        result.addAll(_visiblePolygons(cached, ctx.extent));
+        result.addAll(cached);
         continue;
       }
 
@@ -256,19 +261,19 @@ class MapRenderer {
       _polyCacheSource[layer.id] = layer;
       _polyCacheTier[layer.id] = activeTier;
       if (hasLabels) _polyCacheLabelsVisible[layer.id] = labelsVisible;
-      result.addAll(_visiblePolygons(built, ctx.extent));
+      result.addAll(built);
     }
 
     return result;
   }
 
-  List<_CachedPolygon> _buildLayerPolygons(
+  List<fmap.Polygon> _buildLayerPolygons(
     VectorMapLayer layer,
     RenderContext ctx, {
     MultiScaleGeometryCache? lodCache,
     PlotLodTier activeTier = PlotLodTier.full,
   }) {
-    final out = <_CachedPolygon>[];
+    final out = <fmap.Polygon>[];
     final style = layer.style;
     final renderCrs = ctx.renderCrs;
     final srcCrs = layer.sourceCrs;
@@ -330,7 +335,7 @@ class MapRenderer {
   /// Extracted into a helper so both the LOD path and the fallback path share
   /// identical polygon construction logic — no divergence between code paths.
   void _appendPolygonParts(
-    List<_CachedPolygon> out, {
+    List<fmap.Polygon> out, {
     required VectorFeature feature,
     required VectorMapLayer layer,
     required RenderContext ctx,
@@ -344,30 +349,35 @@ class MapRenderer {
       // Transform outer ring.
       // EPSG:4326 → EPSG:4326 is identity: CoordinateTransform returns
       // List.unmodifiable(ring) with zero projection math.
-      final outer =
-          ctx.transform.transformRing(srcCrs, renderCrs, part.outerRing);
+      final outer = _removeNearCollinearPoints(
+        ctx.transform.transformRing(srcCrs, renderCrs, part.outerRing),
+        closed: true,
+      );
       if (outer.length < 3) continue;
 
       // Transform hole rings (empty for most plot polygons).
       final holes = <List<LatLng>>[];
       for (final hole in part.holes) {
-        final transformed =
-            ctx.transform.transformRing(srcCrs, renderCrs, hole);
+        final transformed = _removeNearCollinearPoints(
+          ctx.transform.transformRing(srcCrs, renderCrs, hole),
+          closed: true,
+        );
         if (transformed.length >= 3) holes.add(transformed);
       }
 
       // Label: only at full tier (zoom ≥ minimumZoom) and when the feature
       // has a non-empty name.  Exactly matches the existing label behaviour
       // so the label zoom boundary works identically.
-      final labelText = feature.name.isNotEmpty &&
+      final labelText =
+          feature.name.isNotEmpty &&
               ctx.zoom >= layer.labelConfig.minimumZoom &&
               (layer.labelConfig.maximumZoom == null ||
                   ctx.zoom <= layer.labelConfig.maximumZoom!.toDouble())
           ? feature.name
           : null;
 
-      out.add(_CachedPolygon(
-        polygon: fmap.Polygon(
+      out.add(
+        fmap.Polygon(
           points: outer,
           holePointsList: holes.isEmpty ? null : holes,
           color: style.fillColor,
@@ -381,8 +391,7 @@ class MapRenderer {
             fontFamily: layer.labelConfig.fontFamily,
           ),
         ),
-        bounds: _boundsForPoints(outer),
-      ));
+      );
     }
   }
 
@@ -399,8 +408,8 @@ class MapRenderer {
   /// no per-frame work is needed here.
   ///
   /// [featureColorOverrides] overrides the stroke color per feature id for
-  /// poor/critical condition roads.  When non-empty the cache is bypassed but
-  /// a viewport pre-test (Phase 4) skips features outside the current extent.
+  /// poor/critical condition roads. When non-empty, the cache is rebuilt only
+  /// when the override map changes.
   List<fmap.Polyline> buildPolylines(
     RenderContext ctx, {
     Map<String, Color>? featureColorOverrides,
@@ -420,7 +429,7 @@ class MapRenderer {
         if (cached != null &&
             cachedSource != null &&
             identical(cachedSource, layer)) {
-          result.addAll(_visiblePolylines(cached, ctx.extent));
+          result.addAll(cached);
           continue;
         }
       }
@@ -434,10 +443,8 @@ class MapRenderer {
       if (!hasColorOverrides) {
         _lineCache[layer.id] = built;
         _lineCacheSource[layer.id] = layer;
-        result.addAll(_visiblePolylines(built, ctx.extent));
-      } else {
-        result.addAll(built.map((entry) => entry.polyline));
       }
+      result.addAll(built);
     }
 
     return result;
@@ -452,8 +459,7 @@ class MapRenderer {
   /// content of [featureBufferOverrides] so it is rebuilt only when road
   /// conditions actually change, not on every pan frame.
   ///
-  /// A viewport pre-test skips features whose geographic bounding box does not
-  /// intersect the current extent before calling transformRing.
+  /// Buffer geometry is cached until the road-condition overrides change.
   List<fmap.Polyline> buildBufferPolylines(
     RenderContext ctx, {
     required Map<String, Color>? featureBufferOverrides,
@@ -486,8 +492,9 @@ class MapRenderer {
 
       _bufferLineCache[layer.id] = built;
       // Store an unmodifiable snapshot of the override map as the cache key.
-      _bufferLineCacheOverrides[layer.id] =
-          Map.unmodifiable(featureBufferOverrides);
+      _bufferLineCacheOverrides[layer.id] = Map.unmodifiable(
+        featureBufferOverrides,
+      );
 
       result.addAll(built);
     }
@@ -508,16 +515,15 @@ class MapRenderer {
     return true;
   }
 
-  List<_CachedPolyline> _buildLayerPolylines(
+  List<fmap.Polyline> _buildLayerPolylines(
     VectorMapLayer layer,
     RenderContext ctx, {
     Map<String, Color>? featureColorOverrides,
   }) {
-    final out = <_CachedPolyline>[];
+    final out = <fmap.Polyline>[];
     final style = layer.style;
     final renderCrs = ctx.renderCrs;
     final srcCrs = layer.sourceCrs;
-    final viewport = ctx.extent; // geographic viewport for pre-test
 
     // Build the stroke pattern once for the whole layer.
     final dashArray = style.strokeDashArray;
@@ -531,21 +537,8 @@ class MapRenderer {
       pattern = const fmap.StrokePattern.solid();
     }
 
-    final hasColorOverrides =
-        featureColorOverrides != null && featureColorOverrides.isNotEmpty;
-
     for (final feature in layer.features) {
       if (feature.geometry.isEmpty) continue;
-
-      // Phase 4 viewport pre-test: when the cache is bypassed due to color
-      // overrides, skip features that lie entirely outside the viewport before
-      // paying for any CRS transform work.
-      final bbox = feature.geometry.bounds;
-      if (hasColorOverrides &&
-          bbox != null &&
-          !viewport.intersects(bbox, marginFraction: 0.01)) {
-        continue;
-      }
 
       final featureColor =
           featureColorOverrides?[feature.id] ?? style.strokeColor;
@@ -553,15 +546,14 @@ class MapRenderer {
       for (final part in feature.geometry.parts) {
         if (part.outerRing.length < 2) continue;
 
-        final points = ctx.transform.transformRing(
-          srcCrs,
-          renderCrs,
-          part.outerRing,
+        final points = _removeNearCollinearPoints(
+          ctx.transform.transformRing(srcCrs, renderCrs, part.outerRing),
+          closed: false,
         );
         if (points.length < 2) continue;
 
-        out.add(_CachedPolyline(
-          polyline: fmap.Polyline(
+        out.add(
+          fmap.Polyline(
             points: points,
             strokeWidth: style.strokeWidth.clamp(0.5, 20.0),
             color: featureColor,
@@ -569,59 +561,81 @@ class MapRenderer {
             strokeCap: StrokeCap.round,
             strokeJoin: StrokeJoin.round,
           ),
-          bounds: bbox,
-        ));
+        );
       }
     }
     return List.unmodifiable(out);
   }
 
-  static List<fmap.Polygon> _visiblePolygons(
-    List<_CachedPolygon> cached,
-    MapExtent viewport,
-  ) {
-    final visible = <fmap.Polygon>[];
-    for (final entry in cached) {
-      final bounds = entry.bounds;
-      if (bounds != null &&
-          !viewport.intersects(bounds, marginFraction: 0.01)) {
-        continue;
+  static List<LatLng> _removeNearCollinearPoints(
+    List<LatLng> points, {
+    required bool closed,
+  }) {
+    if (points.length < 3) return List.unmodifiable(points);
+
+    final wasClosed =
+        points.first.latitude == points.last.latitude &&
+        points.first.longitude == points.last.longitude;
+    final source = closed && wasClosed
+        ? points.sublist(0, points.length - 1)
+        : List<LatLng>.from(points);
+    if (source.length < 3) return List.unmodifiable(source);
+
+    var reduced = List<LatLng>.from(source);
+    var removedAny = true;
+    while (removedAny && reduced.length >= 3) {
+      removedAny = false;
+      final keep = <LatLng>[reduced.first];
+      for (var i = 1; i < reduced.length - 1; i++) {
+        if (!_isNearCollinear(reduced[i - 1], reduced[i], reduced[i + 1])) {
+          keep.add(reduced[i]);
+        } else {
+          removedAny = true;
+        }
       }
-      visible.add(entry.polygon);
+      keep.add(reduced.last);
+      reduced = keep;
+
+      if (closed && reduced.length >= 3) {
+        if (_isNearCollinear(
+          reduced[reduced.length - 2],
+          reduced.last,
+          reduced.first,
+        )) {
+          reduced.removeLast();
+          removedAny = true;
+        }
+        if (reduced.length >= 3 &&
+            _isNearCollinear(reduced.last, reduced.first, reduced[1])) {
+          reduced.removeAt(0);
+          removedAny = true;
+        }
+      }
     }
-    return List.unmodifiable(visible);
+
+    if (closed && wasClosed) {
+      if (reduced.length >= 3) {
+        reduced.add(reduced.first);
+      } else {
+        return List.unmodifiable(source);
+      }
+    }
+    return List.unmodifiable(reduced);
   }
 
-  static List<fmap.Polyline> _visiblePolylines(
-    List<_CachedPolyline> cached,
-    MapExtent viewport,
-  ) {
-    final visible = <fmap.Polyline>[];
-    for (final entry in cached) {
-      final bounds = entry.bounds;
-      if (bounds != null &&
-          !viewport.intersects(bounds, marginFraction: 0.01)) {
-        continue;
-      }
-      visible.add(entry.polyline);
-    }
-    return List.unmodifiable(visible);
+  static bool _isNearCollinear(LatLng a, LatLng b, LatLng c) {
+    final abX = b.longitude - a.longitude;
+    final abY = b.latitude - a.latitude;
+    final bcX = c.longitude - b.longitude;
+    final bcY = c.latitude - b.latitude;
+    final lengthProduct = _hypot(abX, abY) * _hypot(bcX, bcY);
+    if (lengthProduct == 0) return true;
+
+    final cross = (abX * bcY) - (abY * bcX);
+    return cross.abs() / lengthProduct <= 0.0000001;
   }
 
-  static MapExtent? _boundsForPoints(List<LatLng> points) {
-    if (points.isEmpty) return null;
-    var xmin = points.first.longitude;
-    var xmax = xmin;
-    var ymin = points.first.latitude;
-    var ymax = ymin;
-    for (final point in points.skip(1)) {
-      if (point.longitude < xmin) xmin = point.longitude;
-      if (point.longitude > xmax) xmax = point.longitude;
-      if (point.latitude < ymin) ymin = point.latitude;
-      if (point.latitude > ymax) ymax = point.latitude;
-    }
-    return MapExtent(xmin: xmin, ymin: ymin, xmax: xmax, ymax: ymax);
-  }
+  static double _hypot(double x, double y) => math.sqrt(x * x + y * y);
 
   List<fmap.Polyline> _buildLayerBufferPolylines(
     VectorMapLayer layer,
@@ -632,19 +646,11 @@ class MapRenderer {
     final style = layer.style;
     final renderCrs = ctx.renderCrs;
     final srcCrs = layer.sourceCrs;
-    final viewport = ctx.extent;
-
     for (final feature in layer.features) {
       // Only features that have a buffer color need processing.
       final bufferColor = featureBufferOverrides[feature.id];
       if (bufferColor == null) continue;
       if (feature.geometry.isEmpty) continue;
-
-      // Viewport pre-test: skip off-screen features.
-      final bbox = feature.geometry.bounds;
-      if (bbox != null && !viewport.intersects(bbox, marginFraction: 0.01)) {
-        continue;
-      }
 
       for (final part in feature.geometry.parts) {
         if (part.outerRing.length < 2) continue;
@@ -656,14 +662,16 @@ class MapRenderer {
         );
         if (points.length < 2) continue;
 
-        out.add(fmap.Polyline(
-          points: points,
-          strokeWidth: (style.strokeWidth + 6.0).clamp(2.0, 26.0),
-          color: bufferColor,
-          pattern: const fmap.StrokePattern.solid(),
-          strokeCap: StrokeCap.round,
-          strokeJoin: StrokeJoin.round,
-        ));
+        out.add(
+          fmap.Polyline(
+            points: points,
+            strokeWidth: (style.strokeWidth + 6.0).clamp(2.0, 26.0),
+            color: bufferColor,
+            pattern: const fmap.StrokePattern.solid(),
+            strokeCap: StrokeCap.round,
+            strokeJoin: StrokeJoin.round,
+          ),
+        );
       }
     }
     return List.unmodifiable(out);
@@ -717,12 +725,14 @@ class MapRenderer {
         }
         if (outerRings.isEmpty) continue;
 
-        built.add(EngineFeatureRef(
-          layerId: layer.id,
-          featureId: feature.id,
-          rings: List.unmodifiable(outerRings),
-          properties: feature.properties,
-        ));
+        built.add(
+          EngineFeatureRef(
+            layerId: layer.id,
+            featureId: feature.id,
+            rings: List.unmodifiable(outerRings),
+            properties: feature.properties,
+          ),
+        );
       }
 
       final builtUnmod = List<EngineFeatureRef>.unmodifiable(built);
@@ -775,12 +785,14 @@ class MapRenderer {
         }
         if (segs.isEmpty) continue;
 
-        built.add(LineFeatureRef(
-          layerId: layer.id,
-          featureId: feature.id,
-          segments: List.unmodifiable(segs),
-          properties: feature.properties,
-        ));
+        built.add(
+          LineFeatureRef(
+            layerId: layer.id,
+            featureId: feature.id,
+            segments: List.unmodifiable(segs),
+            properties: feature.properties,
+          ),
+        );
       }
 
       final builtUnmod = List<LineFeatureRef>.unmodifiable(built);
@@ -791,20 +803,6 @@ class MapRenderer {
 
     return List.unmodifiable(result);
   }
-}
-
-class _CachedPolygon {
-  final fmap.Polygon polygon;
-  final MapExtent? bounds;
-
-  const _CachedPolygon({required this.polygon, required this.bounds});
-}
-
-class _CachedPolyline {
-  final fmap.Polyline polyline;
-  final MapExtent? bounds;
-
-  const _CachedPolyline({required this.polyline, required this.bounds});
 }
 
 // =============================================================================

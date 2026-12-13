@@ -79,7 +79,7 @@ class MapRenderer {
   /// Maps layer id → pre-built fmap.Polygon list.
   /// Valid until the layer data, style, destination CRS, or active LOD tier
   /// changes.
-  final Map<String, List<fmap.Polygon>> _polyCache = {};
+  final Map<String, List<_CachedPolygon>> _polyCache = {};
 
   /// Maps layer id → source layer reference used to build the cache entry.
   /// Used to detect style/data changes without a full rebuild.
@@ -98,7 +98,7 @@ class MapRenderer {
   /// Maps layer id → pre-built fmap.Polyline list (dashed/colored road lines).
   /// Never contains buffer halos — those live in _bufferLineCache.
   /// Invalidated under the same conditions as the polygon cache.
-  final Map<String, List<fmap.Polyline>> _lineCache = {};
+  final Map<String, List<_CachedPolyline>> _lineCache = {};
 
   /// Maps layer id → source layer reference for the polyline cache.
   final Map<String, VectorMapLayer> _lineCacheSource = {};
@@ -242,7 +242,7 @@ class MapRenderer {
           cachedTier == activeTier;
 
       if (cacheValid) {
-        result.addAll(cached);
+        result.addAll(_visiblePolygons(cached, ctx.extent));
         continue;
       }
 
@@ -256,19 +256,19 @@ class MapRenderer {
       _polyCacheSource[layer.id] = layer;
       _polyCacheTier[layer.id] = activeTier;
       if (hasLabels) _polyCacheLabelsVisible[layer.id] = labelsVisible;
-      result.addAll(built);
+      result.addAll(_visiblePolygons(built, ctx.extent));
     }
 
     return result;
   }
 
-  List<fmap.Polygon> _buildLayerPolygons(
+  List<_CachedPolygon> _buildLayerPolygons(
     VectorMapLayer layer,
     RenderContext ctx, {
     MultiScaleGeometryCache? lodCache,
     PlotLodTier activeTier = PlotLodTier.full,
   }) {
-    final out = <fmap.Polygon>[];
+    final out = <_CachedPolygon>[];
     final style = layer.style;
     final renderCrs = ctx.renderCrs;
     final srcCrs = layer.sourceCrs;
@@ -330,7 +330,7 @@ class MapRenderer {
   /// Extracted into a helper so both the LOD path and the fallback path share
   /// identical polygon construction logic — no divergence between code paths.
   void _appendPolygonParts(
-    List<fmap.Polygon> out, {
+    List<_CachedPolygon> out, {
     required VectorFeature feature,
     required VectorMapLayer layer,
     required RenderContext ctx,
@@ -366,19 +366,22 @@ class MapRenderer {
           ? feature.name
           : null;
 
-      out.add(fmap.Polygon(
-        points: outer,
-        holePointsList: holes.isEmpty ? null : holes,
-        color: style.fillColor,
-        borderColor: style.strokeColor,
-        borderStrokeWidth: style.strokeWidth.clamp(0.0, 100.0),
-        label: labelText,
-        labelStyle: TextStyle(
-          color: layer.labelConfig.textColor,
-          fontSize: layer.labelConfig.fontSize * 0.85,
-          fontWeight: layer.labelConfig.fontWeight,
-          fontFamily: layer.labelConfig.fontFamily,
+      out.add(_CachedPolygon(
+        polygon: fmap.Polygon(
+          points: outer,
+          holePointsList: holes.isEmpty ? null : holes,
+          color: style.fillColor,
+          borderColor: style.strokeColor,
+          borderStrokeWidth: style.strokeWidth.clamp(0.0, 100.0),
+          label: labelText,
+          labelStyle: TextStyle(
+            color: layer.labelConfig.textColor,
+            fontSize: layer.labelConfig.fontSize * 0.85,
+            fontWeight: layer.labelConfig.fontWeight,
+            fontFamily: layer.labelConfig.fontFamily,
+          ),
         ),
+        bounds: _boundsForPoints(outer),
       ));
     }
   }
@@ -417,7 +420,7 @@ class MapRenderer {
         if (cached != null &&
             cachedSource != null &&
             identical(cachedSource, layer)) {
-          result.addAll(cached);
+          result.addAll(_visiblePolylines(cached, ctx.extent));
           continue;
         }
       }
@@ -431,9 +434,10 @@ class MapRenderer {
       if (!hasColorOverrides) {
         _lineCache[layer.id] = built;
         _lineCacheSource[layer.id] = layer;
+        result.addAll(_visiblePolylines(built, ctx.extent));
+      } else {
+        result.addAll(built.map((entry) => entry.polyline));
       }
-
-      result.addAll(built);
     }
 
     return result;
@@ -504,12 +508,12 @@ class MapRenderer {
     return true;
   }
 
-  List<fmap.Polyline> _buildLayerPolylines(
+  List<_CachedPolyline> _buildLayerPolylines(
     VectorMapLayer layer,
     RenderContext ctx, {
     Map<String, Color>? featureColorOverrides,
   }) {
-    final out = <fmap.Polyline>[];
+    final out = <_CachedPolyline>[];
     final style = layer.style;
     final renderCrs = ctx.renderCrs;
     final srcCrs = layer.sourceCrs;
@@ -536,11 +540,11 @@ class MapRenderer {
       // Phase 4 viewport pre-test: when the cache is bypassed due to color
       // overrides, skip features that lie entirely outside the viewport before
       // paying for any CRS transform work.
-      if (hasColorOverrides) {
-        final bbox = feature.geometry.bounds;
-        if (bbox != null && !viewport.intersects(bbox, marginFraction: 0.01)) {
-          continue;
-        }
+      final bbox = feature.geometry.bounds;
+      if (hasColorOverrides &&
+          bbox != null &&
+          !viewport.intersects(bbox, marginFraction: 0.01)) {
+        continue;
       }
 
       final featureColor =
@@ -556,17 +560,67 @@ class MapRenderer {
         );
         if (points.length < 2) continue;
 
-        out.add(fmap.Polyline(
-          points: points,
-          strokeWidth: style.strokeWidth.clamp(0.5, 20.0),
-          color: featureColor,
-          pattern: pattern,
-          strokeCap: StrokeCap.round,
-          strokeJoin: StrokeJoin.round,
+        out.add(_CachedPolyline(
+          polyline: fmap.Polyline(
+            points: points,
+            strokeWidth: style.strokeWidth.clamp(0.5, 20.0),
+            color: featureColor,
+            pattern: pattern,
+            strokeCap: StrokeCap.round,
+            strokeJoin: StrokeJoin.round,
+          ),
+          bounds: bbox,
         ));
       }
     }
     return List.unmodifiable(out);
+  }
+
+  static List<fmap.Polygon> _visiblePolygons(
+    List<_CachedPolygon> cached,
+    MapExtent viewport,
+  ) {
+    final visible = <fmap.Polygon>[];
+    for (final entry in cached) {
+      final bounds = entry.bounds;
+      if (bounds != null &&
+          !viewport.intersects(bounds, marginFraction: 0.01)) {
+        continue;
+      }
+      visible.add(entry.polygon);
+    }
+    return List.unmodifiable(visible);
+  }
+
+  static List<fmap.Polyline> _visiblePolylines(
+    List<_CachedPolyline> cached,
+    MapExtent viewport,
+  ) {
+    final visible = <fmap.Polyline>[];
+    for (final entry in cached) {
+      final bounds = entry.bounds;
+      if (bounds != null &&
+          !viewport.intersects(bounds, marginFraction: 0.01)) {
+        continue;
+      }
+      visible.add(entry.polyline);
+    }
+    return List.unmodifiable(visible);
+  }
+
+  static MapExtent? _boundsForPoints(List<LatLng> points) {
+    if (points.isEmpty) return null;
+    var xmin = points.first.longitude;
+    var xmax = xmin;
+    var ymin = points.first.latitude;
+    var ymax = ymin;
+    for (final point in points.skip(1)) {
+      if (point.longitude < xmin) xmin = point.longitude;
+      if (point.longitude > xmax) xmax = point.longitude;
+      if (point.latitude < ymin) ymin = point.latitude;
+      if (point.latitude > ymax) ymax = point.latitude;
+    }
+    return MapExtent(xmin: xmin, ymin: ymin, xmax: xmax, ymax: ymax);
   }
 
   List<fmap.Polyline> _buildLayerBufferPolylines(
@@ -737,6 +791,20 @@ class MapRenderer {
 
     return List.unmodifiable(result);
   }
+}
+
+class _CachedPolygon {
+  final fmap.Polygon polygon;
+  final MapExtent? bounds;
+
+  const _CachedPolygon({required this.polygon, required this.bounds});
+}
+
+class _CachedPolyline {
+  final fmap.Polyline polyline;
+  final MapExtent? bounds;
+
+  const _CachedPolyline({required this.polyline, required this.bounds});
 }
 
 // =============================================================================

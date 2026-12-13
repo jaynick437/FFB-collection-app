@@ -52,6 +52,11 @@ SQLite WebAssembly support files before building. GitHub Pages serves the app
 over HTTPS, which mobile browsers require for location access. Users can
 optionally add the hosted app to their home screen from their browser's menu.
 
+The map caches plot and road geometry, but only passes features intersecting
+the active viewport to Flutter Map. Camera movement updates that viewport
+selection after a short debounce, reducing mobile CPU use without changing the
+map engine or stored geometry.
+
 Local collection data is stored in the browser's IndexedDB database, separate
 from the mobile app's SQLite database. Data can be shared through the app's
 server sync when configured; it is not copied directly between devices. Map

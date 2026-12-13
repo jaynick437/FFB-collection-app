@@ -420,6 +420,8 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // Debounce for zoom-triggered pin rebuilds.
   Timer? _pinZoomDebounce;
   static const _kPinZoomDebounce = Duration(milliseconds: 150);
+  Timer? _viewportCullingDebounce;
+  static const _kViewportCullingDebounce = Duration(milliseconds: 80);
 
   double? _pinCameraZoom;
   double? _pinCameraZoomBucket;
@@ -512,6 +514,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
   void dispose() {
     widget.locationNotifier?.removeListener(_onLocationChanged);
     _pinZoomDebounce?.cancel();
+    _viewportCullingDebounce?.cancel();
     _mapSettings.removeListener(_onSettingsChanged);
     _layerStack.removeListener(_onLayerStackChanged);
     _basemapManager.removeListener(_onBasemapChanged);
@@ -555,7 +558,11 @@ class _MapCanvasState extends State<CustomMapWidget> {
         if (ctx != null &&
             _renderer.needsPolygonRebuild(ctx, activeTier: newTier)) {
           _buildPolygons();
+        } else {
+          _scheduleViewportCulling();
         }
+      } else {
+        _scheduleViewportCulling();
       }
       // No-op when neither tier nor bucket changed (pure pan within same
       // zoom level). flutter_map handles the viewport repositioning internally.
@@ -681,6 +688,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
       if (mounted) setState(() {});
       return;
     }
+
     final polys = _renderer.buildPolygons(
       ctx,
       lodCache: _lodCache,
@@ -713,6 +721,39 @@ class _MapCanvasState extends State<CustomMapWidget> {
         _lastLineBufferOverrides = bufferOverrides;
       });
     }
+  }
+
+  void _scheduleViewportCulling() {
+    _viewportCullingDebounce?.cancel();
+    _viewportCullingDebounce = Timer(_kViewportCullingDebounce, () {
+      final ctx = _renderContext();
+      if (ctx == null) return;
+
+      final polygons = _renderer.buildPolygons(
+        ctx,
+        lodCache: _lodCache,
+        activeTier: _activeLodTier,
+      );
+      final colorOverrides = _resolveLineColorOverrides(ctx);
+      final bufferOverrides = _resolveLineBufferOverrides(ctx);
+      final polylines = _renderer.buildPolylines(
+        ctx,
+        featureColorOverrides: colorOverrides,
+      );
+      final bufferPolylines = _renderer.buildBufferPolylines(
+        ctx,
+        featureBufferOverrides: bufferOverrides,
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _fmEnginePolygons = polygons;
+        _fmEnginePolylines = polylines;
+        _fmEngineBufferPolylines = bufferPolylines;
+        _lastLineColorOverrides = colorOverrides;
+        _lastLineBufferOverrides = bufferOverrides;
+      });
+    });
   }
 
   void _scheduleZoomPinRebuild() {

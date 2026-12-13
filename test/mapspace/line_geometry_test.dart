@@ -131,6 +131,43 @@ void main() {
       );
     });
 
+    test('culls cached roads to the active viewport', () {
+      final layer = _roadLayer([
+        _feature('west', 'LineString', [
+          [-10.0, 0.0],
+          [-9.0, 0.0],
+        ]),
+        _feature('inside', 'LineString', [
+          [0.1, 0.1],
+          [0.2, 0.2],
+        ]),
+        _feature('east', 'LineString', [
+          [10.0, 0.0],
+          [11.0, 0.0],
+        ]),
+      ]);
+      final renderer = MapRenderer();
+
+      expect(
+        renderer.buildPolylines(_contextFor(layer)),
+        hasLength(3),
+      );
+      expect(
+        renderer.buildPolylines(
+          _contextFor(
+            layer,
+            extent: const MapExtent(
+              xmin: 0,
+              ymin: 0,
+              xmax: 1,
+              ymax: 1,
+            ),
+          ),
+        ),
+        hasLength(1),
+      );
+    });
+
     test('renders every valid line part in the roads GeoJSON asset', () async {
       final featureCollection = jsonDecode(
         await rootBundle.loadString('kwae_roads.geojson'),
@@ -234,6 +271,60 @@ void main() {
       expect(polygons[2].points, _latLngs(multiRingOne));
       expect(polygons[3].points, _latLngs(multiRingTwo));
     });
+
+    test('culls cached polygons to the active viewport', () {
+      final layer = canvas.buildVectorLayerFromGeoJson(
+        id: 'plots-viewport-test',
+        name: 'Plots',
+        zIndex: 10,
+        featureCollection: {
+          'type': 'FeatureCollection',
+          'features': [
+            _feature('west', 'Polygon', [
+              [
+                [-10.0, 0.0],
+                [-9.0, 0.0],
+                [-9.0, 1.0],
+                [-10.0, 0.0],
+              ],
+            ]),
+            _feature('inside', 'Polygon', [
+              [
+                [0.1, 0.1],
+                [0.2, 0.1],
+                [0.2, 0.2],
+                [0.1, 0.1],
+              ],
+            ]),
+            _feature('east', 'Polygon', [
+              [
+                [10.0, 0.0],
+                [11.0, 0.0],
+                [11.0, 1.0],
+                [10.0, 0.0],
+              ],
+            ]),
+          ],
+        },
+      );
+      final renderer = MapRenderer();
+
+      expect(renderer.buildPolygons(_contextFor(layer)), hasLength(3));
+      expect(
+        renderer.buildPolygons(
+          _contextFor(
+            layer,
+            extent: const MapExtent(
+              xmin: 0,
+              ymin: 0,
+              xmax: 1,
+              ymax: 1,
+            ),
+          ),
+        ),
+        hasLength(1),
+      );
+    });
   });
 }
 
@@ -266,10 +357,18 @@ List<LatLng> _latLngs(List<dynamic> coordinates) => coordinates
         ))
     .toList(growable: false);
 
-RenderContext _contextFor(VectorMapLayer layer) {
+RenderContext _contextFor(
+  VectorMapLayer layer, {
+  MapExtent extent = const MapExtent(
+    xmin: -20,
+    ymin: -20,
+    xmax: 20,
+    ymax: 20,
+  ),
+}) {
   final layerStack = LayerStack()..addLayer(layer);
   final settings = MapSettings(
-    extent: const MapExtent(xmin: -1, ymin: 0, xmax: 2, ymax: 3),
+    extent: extent,
     outputSize: const Size(400, 300),
   );
   return RenderContext.create(

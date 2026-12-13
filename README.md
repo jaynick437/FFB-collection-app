@@ -46,7 +46,8 @@ The production files are written to `build/web`.
    environment. For a standard repository it will look like
    `https://<username>.github.io/<repository>/`.
 
-The workflow builds with the repository path as its base URL and generates the
+The workflow builds with the repository path as its base URL, keeps the full
+Material icon font for reliable mobile-browser rendering, and generates the
 SQLite WebAssembly support files before building. GitHub Pages serves the app
 over HTTPS, which mobile browsers require for location access. Users can
 optionally add the hosted app to their home screen from their browser's menu.

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_map/flutter_map.dart' as fmap;
@@ -157,6 +158,63 @@ void main() {
       expect(lines[0].points, hasLength(2));
       expect(lines[1].points, hasLength(4));
     });
+
+    test(
+      'simplifies near-straight display runs by zoom without changing source or hit-test geometry',
+      () {
+        final straightRun = [
+          [0.0, 0.0],
+          [1.0, 0.0005],
+          [2.0, 0.0],
+          [3.0, 0.0005],
+          [4.0, 0.0],
+        ];
+        final curve = [
+          [0.0, 0.0],
+          [1.0, 1.0],
+          [2.0, 0.0],
+          [3.0, 1.0],
+        ];
+        final layer = canvas.buildVectorLayerFromGeoJson(
+          id: 'roads-render-detail-test',
+          name: 'Roads',
+          zIndex: 5,
+          style: const LayerStyle(strokeDashArray: [12.0, 8.0]),
+          featureCollection: {
+            'type': 'FeatureCollection',
+            'features': [
+              _feature('straight-run', 'LineString', straightRun),
+              _feature('curve', 'LineString', curve),
+            ],
+          },
+        );
+        final renderer = MapRenderer();
+
+        final overviewContext = _contextFor(layer, zoom: 11.5);
+        final overviewLines = renderer.buildPolylines(overviewContext);
+        final lineRefs = renderer.buildLineRefs(overviewContext);
+
+        expect(overviewLines[0].points, [
+          _latLngs(straightRun).first,
+          _latLngs(straightRun).last,
+        ]);
+        expect(overviewLines[1].points, _latLngs(curve));
+        expect(overviewLines.first.pattern, const fmap.StrokePattern.solid());
+        expect(
+          layer.features.first.geometry.parts.single.outerRing,
+          _latLngs(straightRun),
+        );
+        expect(lineRefs.first.segments.single, _latLngs(straightRun));
+        expect(lineRefs.last.segments.single, _latLngs(curve));
+
+        final detailLines = renderer.buildPolylines(
+          _contextFor(layer, zoom: 16),
+        );
+        expect(detailLines[0].points, _latLngs(straightRun));
+        expect(detailLines[1].points, _latLngs(curve));
+        expect(detailLines.first.pattern.segments, [12.0, 8.0]);
+      },
+    );
 
     test('reuses cached road geometry when the viewport changes', () {
       final layer = _roadLayer([
@@ -402,10 +460,11 @@ List<LatLng> _latLngs(List<dynamic> coordinates) => coordinates
 RenderContext _contextFor(
   VectorMapLayer layer, {
   MapExtent extent = const MapExtent(xmin: -20, ymin: -20, xmax: 20, ymax: 20),
+  double? zoom,
 }) {
   final layerStack = LayerStack()..addLayer(layer);
   final settings = MapSettings(
-    extent: extent,
+    extent: zoom == null ? extent : _extentForZoom(zoom),
     outputSize: const Size(400, 300),
   );
   return RenderContext.create(
@@ -413,6 +472,13 @@ RenderContext _contextFor(
     layerStack: layerStack,
     transform: CoordinateTransform(),
   )!;
+}
+
+MapExtent _extentForZoom(double zoom) {
+  const circumference = 2 * math.pi * 6378137.0;
+  final metersPerPixel = circumference / (256 * math.pow(2, zoom));
+  final width = metersPerPixel * 400;
+  return MapExtent(xmin: -width / 2, ymin: -1, xmax: width / 2, ymax: 1);
 }
 
 List<fmap.Polyline> _renderLines(VectorMapLayer layer) =>

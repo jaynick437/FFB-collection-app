@@ -11,15 +11,18 @@
 // Performance design:
 //   • Polygon geometry is transformed and cached in a Map<layerId, List<fmap.Polygon>>.
 //   • Polyline geometry is transformed and cached in a Map<layerId, List<fmap.Polyline>>.
-//   • Both caches are invalidated ONLY when:
+//   • Polygon caches are invalidated ONLY when:
 //       – a layer is added / removed / style-changed (LAYER_DIRTY)
 //       – the destination CRS changes (CRS_DIRTY)
 //       – the active LOD tier changes (LOD_DIRTY)
-//   • Pan / zoom (EXTENT_DIRTY) does NOT invalidate either cache.
+//   • Pan / zoom (EXTENT_DIRTY) does NOT invalidate polygon caches.
+//   • Line display caches are rebuilt only when their integer zoom bucket
+//     changes, because their display-only simplification is zoom dependent.
 //     flutter_map handles the viewport repositioning of existing geometry.
-//   • Dashed roads use a CustomPainter-based stroke via fmap.Polyline.
-//     The dash pattern is stored in LayerStyle.strokeDashArray and applied
-//     once per layer at cache-build time — no per-frame allocation.
+//   • Road strokes use fmap.Polyline; overview zooms use solid strokes while
+//     detailed zooms retain the configured dash pattern.
+//   • Render-only line simplification is bucketed by zoom; source and
+//     hit-test geometry remain complete.
 //
 // Buffer-halo separation (performance fix — Phase 3):
 //   • buildPolylines()       → dashed/colored road lines only.  Always
@@ -105,6 +108,9 @@ class MapRenderer {
   /// Maps layer id → source layer reference for the polyline cache.
   final Map<String, VectorMapLayer> _lineCacheSource = {};
 
+  /// Integer zoom bucket used to build each display-only line geometry cache.
+  final Map<String, int> _lineCacheZoomBucket = {};
+
   // ── Buffer-halo polyline cache ────────────────────────────────────────────
 
   /// Maps layer id → pre-built solid-stroke buffer-halo Polyline list.
@@ -144,6 +150,7 @@ class MapRenderer {
     _polyCacheTier.remove(layerId);
     _lineCache.remove(layerId);
     _lineCacheSource.remove(layerId);
+    _lineCacheZoomBucket.remove(layerId);
     _bufferLineCache.remove(layerId);
     _bufferLineCacheOverrides.remove(layerId);
     _featureRefCache.remove(layerId);
@@ -160,6 +167,7 @@ class MapRenderer {
     _polyCacheTier.clear();
     _lineCache.clear();
     _lineCacheSource.clear();
+    _lineCacheZoomBucket.clear();
     _bufferLineCache.clear();
     _bufferLineCacheOverrides.clear();
     _featureRefCache.clear();
@@ -402,19 +410,24 @@ class MapRenderer {
   ///
   /// Use [buildBufferPolylines] for the solid halo layer that sits beneath.
   ///
-  /// Same caching strategy as buildPolygons: the list is built once per layer
-  /// and reused on every pan/zoom frame until the layer data or style changes.
+  /// Cached by layer and integer zoom bucket so panning reuses the geometry,
+  /// while zoom-dependent display simplification gets refreshed when needed.
   /// flutter_map's PolylineLayer handles viewport reprojection internally so
   /// no per-frame work is needed here.
   ///
   /// [featureColorOverrides] overrides the stroke color per feature id for
   /// poor/critical condition roads. When non-empty, the cache is rebuilt only
   /// when the override map changes.
+  ///
+  /// Near-collinear points are simplified only in the display copy and the
+  /// tolerance decreases with zoom. Source geometry and hit-test refs are not
+  /// modified.
   List<fmap.Polyline> buildPolylines(
     RenderContext ctx, {
     Map<String, Color>? featureColorOverrides,
   }) {
     final result = <fmap.Polyline>[];
+    final zoomBucket = ctx.zoom.floor();
 
     for (final layer in ctx.visibleLayers) {
       if (layer is! VectorMapLayer) continue;
@@ -428,7 +441,8 @@ class MapRenderer {
         final cachedSource = _lineCacheSource[layer.id];
         if (cached != null &&
             cachedSource != null &&
-            identical(cachedSource, layer)) {
+            identical(cachedSource, layer) &&
+            _lineCacheZoomBucket[layer.id] == zoomBucket) {
           result.addAll(cached);
           continue;
         }
@@ -438,11 +452,13 @@ class MapRenderer {
         layer,
         ctx,
         featureColorOverrides: featureColorOverrides,
+        collinearityTolerance: _lineCollinearityTolerance(zoomBucket),
       );
 
       if (!hasColorOverrides) {
         _lineCache[layer.id] = built;
         _lineCacheSource[layer.id] = layer;
+        _lineCacheZoomBucket[layer.id] = zoomBucket;
       }
       result.addAll(built);
     }
@@ -519,6 +535,7 @@ class MapRenderer {
     VectorMapLayer layer,
     RenderContext ctx, {
     Map<String, Color>? featureColorOverrides,
+    required double collinearityTolerance,
   }) {
     final out = <fmap.Polyline>[];
     final style = layer.style;
@@ -526,7 +543,7 @@ class MapRenderer {
     final srcCrs = layer.sourceCrs;
 
     // Build the stroke pattern once for the whole layer.
-    final dashArray = style.strokeDashArray;
+    final dashArray = ctx.zoom < 12.0 ? null : style.strokeDashArray;
     final fmap.StrokePattern pattern;
     if (dashArray != null && dashArray.length >= 2) {
       pattern = fmap.StrokePattern.dashed(
@@ -549,6 +566,7 @@ class MapRenderer {
         final points = _removeNearCollinearPoints(
           ctx.transform.transformRing(srcCrs, renderCrs, part.outerRing),
           closed: false,
+          relativeTolerance: collinearityTolerance,
         );
         if (points.length < 2) continue;
 
@@ -567,9 +585,18 @@ class MapRenderer {
     return List.unmodifiable(out);
   }
 
+  static double _lineCollinearityTolerance(int zoomBucket) {
+    const overviewTolerance = 0.01;
+    const referenceZoom = 11.5;
+    final zoomAdjusted =
+        overviewTolerance * math.pow(2, referenceZoom - zoomBucket);
+    return math.min(overviewTolerance, zoomAdjusted).toDouble();
+  }
+
   static List<LatLng> _removeNearCollinearPoints(
     List<LatLng> points, {
     required bool closed,
+    double relativeTolerance = 0.0000001,
   }) {
     if (points.length < 3) return List.unmodifiable(points);
 
@@ -587,7 +614,12 @@ class MapRenderer {
       removedAny = false;
       final keep = <LatLng>[reduced.first];
       for (var i = 1; i < reduced.length - 1; i++) {
-        if (!_isNearCollinear(reduced[i - 1], reduced[i], reduced[i + 1])) {
+        if (!_isNearCollinear(
+          reduced[i - 1],
+          reduced[i],
+          reduced[i + 1],
+          relativeTolerance: relativeTolerance,
+        )) {
           keep.add(reduced[i]);
         } else {
           removedAny = true;
@@ -601,12 +633,18 @@ class MapRenderer {
           reduced[reduced.length - 2],
           reduced.last,
           reduced.first,
+          relativeTolerance: relativeTolerance,
         )) {
           reduced.removeLast();
           removedAny = true;
         }
         if (reduced.length >= 3 &&
-            _isNearCollinear(reduced.last, reduced.first, reduced[1])) {
+            _isNearCollinear(
+              reduced.last,
+              reduced.first,
+              reduced[1],
+              relativeTolerance: relativeTolerance,
+            )) {
           reduced.removeAt(0);
           removedAny = true;
         }
@@ -623,7 +661,12 @@ class MapRenderer {
     return List.unmodifiable(reduced);
   }
 
-  static bool _isNearCollinear(LatLng a, LatLng b, LatLng c) {
+  static bool _isNearCollinear(
+    LatLng a,
+    LatLng b,
+    LatLng c, {
+    double relativeTolerance = 0.0000001,
+  }) {
     final abX = b.longitude - a.longitude;
     final abY = b.latitude - a.latitude;
     final bcX = c.longitude - b.longitude;
@@ -632,7 +675,7 @@ class MapRenderer {
     if (lengthProduct == 0) return true;
 
     final cross = (abX * bcY) - (abY * bcX);
-    return cross.abs() / lengthProduct <= 0.0000001;
+    return cross.abs() / lengthProduct <= relativeTolerance;
   }
 
   static double _hypot(double x, double y) => math.sqrt(x * x + y * y);

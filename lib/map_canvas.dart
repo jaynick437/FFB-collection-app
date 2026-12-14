@@ -399,9 +399,10 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // Built lists handed to flutter_map
   List<fmap.Polygon> _fmEnginePolygons = const [];
   List<fmap.Polygon> _fmOverlayPolygons = const []; // selection highlight
-  List<fmap.Polyline> _fmEnginePolylines = const []; // dashed road lines
+  List<fmap.Polyline> _fmEnginePolylines = const []; // road lines
   List<fmap.Polyline> _fmEngineBufferPolylines =
       const []; // solid buffer halos (poor/critical roads)
+  bool _roadsVisible = true;
   List<fmap.Marker> _fmUserPins = const [];
   List<EngineFeatureRef> _featureRefs = const [];
   List<LineFeatureRef> _lineFeatureRefs = const []; // line hit-test refs
@@ -414,7 +415,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // _lastLineBufferOverrides — per-feature buffer-halo overrides (poor/critical)
   //
   // The two maps drive separate PolylineLayer widgets:
-  //   _fmEnginePolylines       → dashed roads, always cacheable
+  //   _fmEnginePolylines       → road strokes, always cacheable
   //   _fmEngineBufferPolylines → solid halos, rebuilt only on condition change
   Map<String, Color>? _lastLineColorOverrides;
   Map<String, Color>? _lastLineBufferOverrides;
@@ -422,6 +423,8 @@ class _MapCanvasState extends State<CustomMapWidget> {
   // Debounce for zoom-triggered pin rebuilds.
   Timer? _pinZoomDebounce;
   static const _kPinZoomDebounce = Duration(milliseconds: 150);
+  // Road visibility follows horizontal ground distance across the viewport.
+  static const _kRoadVisibilityWidthMeters = 5000.0;
 
   double? _pinCameraZoom;
   double? _pinCameraZoomBucket;
@@ -537,6 +540,14 @@ class _MapCanvasState extends State<CustomMapWidget> {
       _triggerFullRender();
     } else if (change & MapSettingsChange.extent != 0 ||
         change & MapSettingsChange.zoom != 0) {
+      final extent = _mapSettings.extent;
+      final roadsVisible =
+          extent == null || extent.widthMeters <= _kRoadVisibilityWidthMeters;
+      if (roadsVisible != _roadsVisible) {
+        _roadsVisible = roadsVisible;
+        if (mounted) setState(() {});
+      }
+
       // Compute new 0.5-step zoom bucket for pin-size decisions.
       final newBucket = (_mapSettings.zoom * 2).round() / 2;
       final bucketChanged = newBucket != _lastCameraZoomBucket;
@@ -1002,12 +1013,16 @@ class _MapCanvasState extends State<CustomMapWidget> {
         child: GestureDetector(
           onTap: m.onTap,
           behavior: HitTestBehavior.opaque,
-          child: CustomPaint(
-            size: Size(pinW, pinH),
-            painter: _TearDropPainter(
-              color: m.pinColor,
-              radius: r,
-              countText: m.pinCountText,
+          child: RepaintBoundary(
+            child: CustomPaint(
+              size: Size(pinW, pinH),
+              isComplex: true,
+              willChange: false,
+              painter: _TearDropPainter(
+                color: m.pinColor,
+                radius: r,
+                countText: m.pinCountText,
+              ),
             ),
           ),
         ),
@@ -1112,6 +1127,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
 
     // Walk line refs from topmost z-order (last in list = highest z-index).
     for (final ref in _lineFeatureRefs.reversed) {
+      if (!_roadsVisible && ref.layerId == 'roads') continue;
       for (final seg in ref.segments) {
         for (var i = 0; i < seg.length - 1; i++) {
           final distSq = _ptSegDistSq(
@@ -1214,13 +1230,14 @@ class _MapCanvasState extends State<CustomMapWidget> {
         //
         // Split into two PolylineLayer widgets (Phase 3 performance fix):
         //
-        //   4a. Buffer halos (solid, wide) — rendered BELOW dashed lines.
-        //       Only emitted for poor/critical condition roads (typically 0–50).
-        //       Served from MapRenderer._bufferLineCache; rebuilt only when road
-        //       conditions change, never during normal panning.
+        //   4a. Condition halos (solid, wide) — visible at every scale and
+        //       rendered below road strokes when those are visible.
+        //       Only emitted for poor/critical roads; cached until conditions
+        //       change.
         //       simplificationTolerance: 0.0 — few features, no benefit needed.
         //
-        //   4b. Dashed road lines — all 1 823 roads with per-feature colors.
+        //   4b. Road lines — hidden when viewport width exceeds 5 km.
+        //       All source geometry and hit-test references remain intact.
         //       Served from MapRenderer._lineCache on every pan frame.
         //       The renderer removes only near-collinear vertices. Flutter Map
         //       performs no additional tolerance-based simplification, so bends
@@ -1236,7 +1253,7 @@ class _MapCanvasState extends State<CustomMapWidget> {
           );
         }
 
-        if (_fmEnginePolylines.isNotEmpty) {
+        if (_roadsVisible && _fmEnginePolylines.isNotEmpty) {
           children.add(
             fmap.PolylineLayer(
               key: const ValueKey('engine_lines'),
@@ -1367,12 +1384,49 @@ class _TearDropPainter extends CustomPainter {
   final Color color;
   final double radius;
   final String countText;
+  final TextPainter? _countPainter;
 
-  const _TearDropPainter({
+  _TearDropPainter({
     required this.color,
     required this.radius,
     required this.countText,
-  });
+  }) : _countPainter = _createCountPainter(countText, radius),
+       _pinShape = _createPinShape(radius);
+
+  final Path _pinShape;
+
+  static Path _createPinShape(double radius) {
+    final cx = radius + 2;
+    final cy = radius + 2;
+    return Path()
+      ..addOval(Rect.fromCircle(center: Offset(cx, cy), radius: radius))
+      ..moveTo(cx - radius * 0.52, cy + radius * 0.52)
+      ..lineTo(cx + radius * 0.52, cy + radius * 0.52)
+      ..lineTo(cx, cy + radius + radius)
+      ..close();
+  }
+
+  static TextPainter? _createCountPainter(String countText, double radius) {
+    if (countText.isEmpty) return null;
+
+    final fontSize = (radius * 0.7).clamp(4.0, 11.0);
+    return TextPainter(
+      text: TextSpan(
+        text: countText,
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: fontSize,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+  }
+
+  late final Paint _shadowPaint = Paint()
+    ..color = Colors.black.withValues(alpha: 0.22);
+  late final Paint _pinPaint = Paint()..color = color;
+  late final Paint _whitePaint = Paint()..color = Colors.white;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1381,44 +1435,20 @@ class _TearDropPainter extends CustomPainter {
     final cy = r + 2;
 
     // Drop shadow
-    canvas.drawCircle(
-      Offset(cx + 1, cy + 2),
-      r,
-      Paint()..color = Colors.black.withValues(alpha: 0.22),
-    );
+    canvas.drawCircle(Offset(cx + 1, cy + 2), r, _shadowPaint);
 
     // Circle body
-    canvas.drawCircle(Offset(cx, cy), r, Paint()..color = color);
+    canvas.drawPath(_pinShape, _pinPaint);
 
-    // Tail
-    final tail = Path()
-      ..moveTo(cx - r * 0.52, cy + r * 0.52)
-      ..lineTo(cx + r * 0.52, cy + r * 0.52)
-      ..lineTo(cx, cy + r + r) // tail length == radius
-      ..close();
-    canvas.drawPath(tail, Paint()..color = color);
-
-    if (countText.isEmpty) {
+    final countPainter = _countPainter;
+    if (countPainter == null) {
       // Empty dot
-      canvas.drawCircle(
-        Offset(cx, cy),
-        r * 0.38,
-        Paint()..color = Colors.white,
-      );
+      canvas.drawCircle(Offset(cx, cy), r * 0.38, _whitePaint);
     } else {
-      final fontSize = (r * 0.7).clamp(4.0, 11.0);
-      final tp = TextPainter(
-        text: TextSpan(
-          text: countText,
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: fontSize,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, Offset(cx - tp.width / 2, cy - tp.height / 2));
+      countPainter.paint(
+        canvas,
+        Offset(cx - countPainter.width / 2, cy - countPainter.height / 2),
+      );
     }
   }
 

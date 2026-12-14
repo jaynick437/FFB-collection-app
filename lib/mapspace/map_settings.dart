@@ -54,6 +54,24 @@ class MapExtent {
 
   LatLng get center => LatLng((ymin + ymax) / 2, (xmin + xmax) / 2);
 
+  /// Approximate ground distance across this extent at its center latitude.
+  ///
+  /// Extents in the current map renderer use EPSG:4326 coordinates.
+  double get widthMeters {
+    final longitudeSpan = width.abs();
+    final wrappedSpan = longitudeSpan >= 360
+        ? 360.0
+        : longitudeSpan > 180
+        ? 360 - longitudeSpan
+        : longitudeSpan;
+    final latitudeRadians = center.latitude * math.pi / 180;
+    return 6371008.8 *
+        math.cos(latitudeRadians).abs() *
+        wrappedSpan *
+        math.pi /
+        180;
+  }
+
   bool get isValid =>
       width > 1e-12 &&
       height > 1e-12 &&

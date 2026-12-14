@@ -3781,10 +3781,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             // satellite/terrain basemaps; clearly distinct from green plots.
             strokeColor: Color.fromARGB(142, 176, 123, 58),
             strokeWidth: 0.8,
-            // Short dash–gap pattern: 6 px dash, 4 px gap.
-            // Matches the conventional GIS dashed-casing road symbol used in
-            // ArcGIS / QGIS for unsealed estate roads at working zoom levels.
-            strokeDashArray: [6.0, 4.0],
+            // Longer dash intervals reduce pattern work when roads are detailed;
+            // overview rendering switches to a continuous stroke.
+            strokeDashArray: [12.0, 8.0],
           ),
           // No labels on individual road segments — road IDs (JN19, IN23 …)
           // are too numerous to label at estate overview scale without clutter.
